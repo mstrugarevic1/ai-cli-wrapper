@@ -49,6 +49,24 @@ _ai_safe_ensure_gitleaks() {
   esac
 }
 
+# Refuses CLI flags that disable the sandbox or permission checks, unless
+# AI_SAFE_ALLOW_DANGEROUS_FLAGS=1 is set.
+_ai_safe_deny_flags() {
+  local arg
+
+  [[ "${AI_SAFE_ALLOW_DANGEROUS_FLAGS:-}" == "1" ]] && return 0
+
+  for arg in "$@"; do
+    case "$arg" in
+      --dangerously-*|--allow-dangerously-*|--yolo|*bypassPermissions*|*danger-full-access*)
+        printf 'Refusing flag that disables sandbox or permission checks: %s\n' "$arg" >&2
+        printf 'Set AI_SAFE_ALLOW_DANGEROUS_FLAGS=1 if you explicitly accept the risk.\n' >&2
+        return 1
+        ;;
+    esac
+  done
+}
+
 # Runs one Gitleaks command and allows findings only through an explicit override.
 _ai_safe_gitleaks() {
   local label="$1"
@@ -91,6 +109,11 @@ _ai_safe_preflight() {
   local update_hint="$4"
   local repo_root
   local no_git=""
+  local file
+  # Default rules only: a .gitleaks.toml inside the repository must not be able
+  # to allowlist its own secrets.
+  local config='[extend]
+useDefault = true'
 
   _ai_safe_require git "$cli" || return 1
 
@@ -113,18 +136,24 @@ _ai_safe_preflight() {
     git status --short
   fi
 
+  for file in .gitleaks.toml .gitleaksignore; do
+    if [[ -e "$repo_root/$file" ]]; then
+      printf 'WARNING: %s found in %s. Review it; an AI tool can write this file.\n' "$file" "$repo_root" >&2
+    fi
+  done
+
   _ai_safe_gitleaks \
     "working directory scan" \
     "$override_name" \
     "$override_value" \
-    gitleaks dir "$repo_root" --redact --verbose --timeout 120 --exit-code 3 || return 1
+    gitleaks dir "$repo_root" --config <(printf '%s\n' "$config") --redact --verbose --timeout 120 --exit-code 3 || return 1
 
   if [[ -z "$no_git" ]]; then
     _ai_safe_gitleaks \
       "git history scan" \
       "$override_name" \
       "$override_value" \
-      gitleaks git "$repo_root" --redact --verbose --timeout 120 --exit-code 3 || return 1
+      gitleaks git "$repo_root" --config <(printf '%s\n' "$config") --redact --verbose --timeout 120 --exit-code 3 || return 1
   fi
 
   if [[ -n "$update_hint" ]]; then
@@ -133,14 +162,17 @@ _ai_safe_preflight() {
 }
 
 # Starts Claude with normal permissions or its optional, explicitly requested sandbox.
+# Claude has no --sandbox flag; the sandbox is enabled through --settings, and
+# failIfUnavailable makes Claude refuse to start when it cannot sandbox.
 _ai_safe_claude() {
   if [[ "${CLAUDE_SAFE_SANDBOX:-}" == "1" ]]; then
-    if claude --help 2>&1 | grep -q -- "--sandbox"; then
-      claude --sandbox --permission-mode default "$@"
+    if claude --help 2>&1 | grep -q -- "--settings"; then
+      claude --settings '{"sandbox":{"enabled":true,"allowUnsandboxedCommands":false,"failIfUnavailable":true}}' \
+        --permission-mode default "$@"
       return $?
     fi
 
-    printf 'Claude sandbox mode was requested, but this Claude CLI does not list a supported sandbox option.\n' >&2
+    printf 'Claude sandbox mode was requested, but this Claude CLI does not support --settings.\n' >&2
 
     if [[ "${CLAUDE_SAFE_ALLOW_UNSANDBOXED:-}" != "1" ]]; then
       printf 'Set CLAUDE_SAFE_ALLOW_UNSANDBOXED=1 to start Claude without sandbox mode.\n' >&2
@@ -153,6 +185,7 @@ _ai_safe_claude() {
 
 # Runs the shared preflight and starts Antigravity in its sandbox.
 agy-safe() {
+  _ai_safe_deny_flags "$@" || return 1
   _ai_safe_preflight agy AGY_SAFE_ALLOW_RISK "${AGY_SAFE_ALLOW_RISK:-}" "brew info --cask antigravity-cli" || return 1
 
   agy --sandbox "$@"
@@ -170,6 +203,7 @@ gemini-safe() {
 
 # Runs the shared preflight and starts Codex with workspace-write sandboxing.
 codex-safe() {
+  _ai_safe_deny_flags "$@" || return 1
   _ai_safe_preflight codex CODEX_SAFE_ALLOW_RISK "${CODEX_SAFE_ALLOW_RISK:-}" "" || return 1
 
   codex --sandbox workspace-write "$@"
@@ -177,6 +211,7 @@ codex-safe() {
 
 # Runs the shared preflight and starts Claude through its sandbox-aware launcher.
 claude-safe() {
+  _ai_safe_deny_flags "$@" || return 1
   _ai_safe_preflight claude CLAUDE_SAFE_ALLOW_RISK "${CLAUDE_SAFE_ALLOW_RISK:-}" "brew info --cask claude-code" || return 1
 
   _ai_safe_claude "$@"

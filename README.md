@@ -70,6 +70,7 @@ Before the CLI starts, the wrapper:
 - scans the repository root with `gitleaks dir`
 - scans Git history with `gitleaks git`
 - blocks on Gitleaks findings
+- refuses flags that disable the CLI sandbox or permission checks
 
 Details: [docs/security-model.md](docs/security-model.md)
 
